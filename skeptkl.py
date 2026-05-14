@@ -642,10 +642,13 @@ def detect_ai_image(image):
                 )
             )
 
+            image_features = image_features / image_features.norm(dim = -1, keepdim = True)
+            text_features = text_features / text_features.norm(dim = -1, keepdim = True)
+            
             logits = (
                 image_features
                 @ text_features.T
-            )
+            ) * 100
 
             probs = logits.softmax(
                 dim=-1
@@ -653,9 +656,14 @@ def detect_ai_image(image):
 
         synthetic_probs = probs[1:]
 
+        real_idx = 0 # "a real photograph"
+        ai_idx = 1 # "an AI-generated image"
+        
         clip_ai_score = float(
-            max(synthetic_probs)
+            probs[ai_idx] - probs[real_idx]
         )
+        clip_ai_score = (clip_ai_score + 1) / 2
+        clip_ai_score = max(0, min(clip_ai_score, 1))
 
         gray = np.array(
             image.convert("L")
@@ -665,13 +673,16 @@ def detect_ai_image(image):
 
         fshift = np.fft.fftshift(f)
 
-        magnitude = np.log(
-            np.abs(fshift) + 1
-        )
+        magnitude = np.abs(fshift)
 
-        fft_score = float(
-            np.mean(magnitude) / 10
-        )
+        center = magnitude.shape[0] // 2
+        low_freq = magnitude[
+            center-20:center+20,
+            center-20:center+20
+            ].mean()
+        total = magnitude.mean()
+
+        fft_score = float(1 - (low_freq / (total + 1e-6)))
 
         fft_score = min(
             max(fft_score, 0),
@@ -679,9 +690,9 @@ def detect_ai_image(image):
         )
 
         final_score = (
-            cnn_score * 0.55
-            + clip_ai_score * 0.25
-            + fft_score * 0.20
+            cnn_score * 0.25 
+            + clip_ai_score * 0.60 
+            + fft_score * 0.15
         )
 
         return min(
@@ -1119,7 +1130,7 @@ if file:
             f"AI-generated text detected in {name}"
         )
 
-    if image_ai_score > 0.20:
+    if image_ai_score > 0.55:
 
         st.warning(
             "SYNTHETIC IMAGE DETECTED"
@@ -1130,7 +1141,7 @@ if file:
             f"AI-generated image detected in {name}"
         )
 
-    if video_ai_score > 0.20:
+    if video_ai_score > 0.55:
 
         st.warning(
             "AI-GENERATED VIDEO DETECTED"
