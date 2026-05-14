@@ -7,12 +7,16 @@ import cv2
 import numpy as np
 import torch
 import open_clip
+import re
+import math
 
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 from PyPDF2 import PdfReader
-from twilio.rest import Client
 from PIL import Image
 from transformers import pipeline
+from plyer import notification
+
 import pytesseract
 import docx
 
@@ -30,10 +34,6 @@ load_dotenv()
 
 VT_API_KEY = os.getenv("VT_API_KEY")
 SAPLING_API_KEY = os.getenv("SAPLING_API_KEY")
-
-TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
-TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
-TWILIO_PHONE = os.getenv("TWILIO_PHONE")
 
 # --------------------
 # PAGE CONFIG
@@ -211,31 +211,22 @@ def log(msg):
     time.sleep(0.4)
 
 # --------------------
-# SMS ALERTS
+# DESKTOP ALERTS
 # --------------------
-def send_alert(message, phone):
+def send_alert(title, message):
 
     try:
 
-        client = Client(
-            TWILIO_ACCOUNT_SID,
-            TWILIO_AUTH_TOKEN
-        )
-
-        client.messages.create(
-            body=message,
-            from_=TWILIO_PHONE,
-            to=phone
-        )
-
-        st.success(
-            "ALERT TRANSMITTED"
+        notification.notify(
+            title=title,
+            message=message,
+            timeout=10
         )
 
     except Exception as e:
 
         st.error(
-            f"Twilio Error: {e}"
+            f"Notification Error: {e}"
         )
 
 # --------------------
@@ -284,7 +275,7 @@ def extract_text(file, name):
     return ""
 
 # --------------------
-# VIRUSTOTAL
+# VIRUSTOTAL FILE SCAN
 # --------------------
 def vt_scan(file_hash):
 
@@ -308,6 +299,49 @@ def vt_scan(file_hash):
 
         st.error(
             f"VirusTotal Error: {e}"
+        )
+
+    return {}
+
+# --------------------
+# VT URL SCAN
+# --------------------
+def vt_url_scan(url):
+
+    try:
+
+        headers = {
+            "x-apikey": VT_API_KEY
+        }
+
+        submit = requests.post(
+            "https://www.virustotal.com/api/v3/urls",
+            headers=headers,
+            data={"url": url}
+        )
+
+        if submit.status_code != 200:
+            return {}
+
+        analysis_id = (
+            submit.json()["data"]["id"]
+        )
+
+        time.sleep(2)
+
+        result = requests.get(
+            f"https://www.virustotal.com/api/v3/analyses/{analysis_id}",
+            headers=headers
+        )
+
+        if result.status_code == 200:
+
+            return result.json()
+
+    except Exception as e:
+
+        st.error(
+            f"VT URL Error: {e}"
         )
 
     return {}
@@ -341,6 +375,210 @@ def ai_scan(text):
         return {}
 
 # --------------------
+# URL INTELLIGENCE
+# --------------------
+KNOWN_BRANDS = [
+    "google",
+    "microsoft",
+    "apple",
+    "amazon",
+    "paypal",
+    "netflix",
+    "facebook",
+    "instagram",
+    "openai",
+    "github",
+    "discord",
+    "steam",
+    "dropbox",
+    "linkedin"
+]
+
+def levenshtein(a, b):
+
+    if len(a) < len(b):
+        return levenshtein(b, a)
+
+    if len(b) == 0:
+        return len(a)
+
+    previous_row = range(len(b) + 1)
+
+    for i, c1 in enumerate(a):
+
+        current_row = [i + 1]
+
+        for j, c2 in enumerate(b):
+
+            insertions = previous_row[j + 1] + 1
+            deletions = current_row[j] + 1
+
+            substitutions = (
+                previous_row[j]
+                + (c1 != c2)
+            )
+
+            current_row.append(
+                min(
+                    insertions,
+                    deletions,
+                    substitutions
+                )
+            )
+
+        previous_row = current_row
+
+    return previous_row[-1]
+
+def shannon_entropy(data):
+
+    if not data:
+        return 0
+
+    entropy = 0
+
+    for x in set(data):
+
+        p_x = (
+            float(data.count(x))
+            / len(data)
+        )
+
+        entropy += (
+            - p_x * math.log2(p_x)
+        )
+
+    return entropy
+
+def analyze_url(url):
+
+    results = {
+        "risk": 0,
+        "flags": []
+    }
+
+    try:
+
+        parsed = urlparse(url)
+
+        domain = parsed.netloc.lower()
+
+        clean_domain = domain.replace(
+            "www.",
+            ""
+        )
+
+        base = clean_domain.split(".")[0]
+
+        # --------------------
+        # TYPOSQUATTING
+        # --------------------
+        for brand in KNOWN_BRANDS:
+
+            dist = levenshtein(
+                base,
+                brand
+            )
+
+            if dist == 1 and base != brand:
+
+                results["risk"] += 40
+
+                results["flags"].append(
+                    f"Possible typosquatting of '{brand}'"
+                )
+
+        # --------------------
+        # PUNYCODE
+        # --------------------
+        if "xn--" in domain:
+
+            results["risk"] += 35
+
+            results["flags"].append(
+                "Punycode / homoglyph domain detected"
+            )
+
+        # --------------------
+        # SUSPICIOUS WORDS
+        # --------------------
+        suspicious = [
+            "login",
+            "verify",
+            "secure",
+            "account",
+            "update",
+            "banking",
+            "signin",
+            "free",
+            "bonus",
+            "wallet",
+            "crypto",
+            "password",
+            "gift"
+        ]
+
+        for word in suspicious:
+
+            if word in url.lower():
+
+                results["risk"] += 5
+
+                results["flags"].append(
+                    f"Suspicious keyword: {word}"
+                )
+
+        # --------------------
+        # HIGH ENTROPY
+        # --------------------
+        entropy = shannon_entropy(url)
+
+        if entropy > 4.5:
+
+            results["risk"] += 20
+
+            results["flags"].append(
+                "High entropy URL"
+            )
+
+        # --------------------
+        # LONG URL
+        # --------------------
+        if len(url) > 120:
+
+            results["risk"] += 10
+
+            results["flags"].append(
+                "Unusually long URL"
+            )
+
+        # --------------------
+        # IP ADDRESS URL
+        # --------------------
+        ip_pattern = r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}"
+
+        if re.search(
+            ip_pattern,
+            domain
+        ):
+
+            results["risk"] += 25
+
+            results["flags"].append(
+                "Direct IP address URL"
+            )
+
+        return results
+
+    except Exception as e:
+
+        st.error(
+            f"URL Analysis Error: {e}"
+        )
+
+        return results
+
+# --------------------
 # AI IMAGE DETECTION
 # --------------------
 def detect_ai_image(image):
@@ -350,16 +588,7 @@ def detect_ai_image(image):
         image = image.convert("RGB")
         image = image.resize((512, 512))
 
-        # --------------------
-        # CNN DETECTOR
-        # --------------------
         cnn_results = image_detector(image)
-
-        st.markdown(
-            "### CNN Detector Output"
-        )
-
-        st.write(cnn_results)
 
         cnn_score = 0
 
@@ -374,8 +603,7 @@ def detect_ai_image(image):
                     "generated",
                     "synthetic",
                     "fake",
-                    "render",
-                    "computer"
+                    "render"
                 ]
             ):
 
@@ -384,9 +612,6 @@ def detect_ai_image(image):
                     r["score"]
                 )
 
-        # --------------------
-        # OPENCLIP FORENSICS
-        # --------------------
         prompts = [
             "a real photograph",
             "an AI-generated image",
@@ -426,29 +651,12 @@ def detect_ai_image(image):
                 dim=-1
             ).cpu().numpy()[0]
 
-        real_prob = float(probs[0])
-
         synthetic_probs = probs[1:]
 
         clip_ai_score = float(
             max(synthetic_probs)
         )
 
-        st.markdown(
-            "### OpenCLIP Forensics"
-        )
-
-        st.write({
-            "Real Photo Probability":
-                f"{real_prob*100:.2f}%",
-
-            "Synthetic Probability":
-                f"{clip_ai_score*100:.2f}%"
-        })
-
-        # --------------------
-        # FFT ANALYSIS
-        # --------------------
         gray = np.array(
             image.convert("L")
         )
@@ -470,18 +678,6 @@ def detect_ai_image(image):
             1
         )
 
-        st.markdown(
-            "### Frequency Analysis"
-        )
-
-        st.write({
-            "FFT Artifact Score":
-                f"{fft_score*100:.2f}%"
-        })
-
-        # --------------------
-        # HYBRID ENSEMBLE
-        # --------------------
         final_score = (
             cnn_score * 0.55
             + clip_ai_score * 0.25
@@ -502,7 +698,7 @@ def detect_ai_image(image):
         return 0
 
 # --------------------
-# VIDEO FRAME EXTRACTION
+# VIDEO FRAMES
 # --------------------
 def extract_video_frames(
     video_path,
@@ -564,9 +760,7 @@ def detect_ai_video(video_file):
 
         with open(temp_path, "wb") as f:
 
-            f.write(
-                video_file.read()
-            )
+            f.write(video_file.read())
 
         frames = extract_video_frames(
             temp_path
@@ -577,31 +771,13 @@ def detect_ai_video(video_file):
 
         scores = []
 
-        st.markdown(
-            "## 🎞 FRAME ANALYSIS"
-        )
-
-        for idx, frame in enumerate(frames):
-
-            st.markdown(
-                f"### Frame {idx+1}"
-            )
-
-            st.image(
-                frame,
-                width=250
-            )
+        for frame in frames:
 
             score = detect_ai_image(
                 frame
             )
 
             scores.append(score)
-
-            st.metric(
-                "Frame AI Probability",
-                f"{score*100:.1f}%"
-            )
 
         os.remove(temp_path)
 
@@ -619,14 +795,14 @@ def detect_ai_video(video_file):
         return 0
 
 # --------------------
-# INPUT PANEL
+# INPUTS
 # --------------------
 st.markdown(
     "## 📁 CASE FILE INTAKE"
 )
 
-phone = st.text_input(
-    "Operator Contact (+E.164)"
+url_input = st.text_input(
+    "Enter URL for Analysis (include HTTP://)"
 )
 
 file = st.file_uploader(
@@ -645,24 +821,123 @@ file = st.file_uploader(
 )
 
 # --------------------
-# MAIN PIPELINE
+# URL PIPELINE
 # --------------------
-if file and phone:
+if url_input:
+
+    st.markdown(
+        "## 🌐 URL FORENSICS"
+    )
+
+    log(
+        "INITIALIZING URL THREAT ANALYSIS"
+    )
+
+    analysis = analyze_url(
+        url_input
+    )
+
+    vt_url = vt_url_scan(
+        url_input
+    )
+
+    for flag in analysis["flags"]:
+
+        st.warning(flag)
+
+    url_risk = analysis["risk"]
+
+    stats = {}
+
+    try:
+
+        stats = (
+            vt_url["data"]["attributes"]
+            ["stats"]
+        )
+
+    except:
+        pass
+
+    malicious = stats.get(
+        "malicious",
+        0
+    )
+
+    suspicious = stats.get(
+        "suspicious",
+        0
+    )
+
+    st.markdown(
+        "## ☣ URL THREAT INTEL"
+    )
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+
+        st.metric(
+            "Malicious",
+            malicious
+        )
+
+    with c2:
+
+        st.metric(
+            "Suspicious",
+            suspicious
+        )
+
+    url_risk += (
+        malicious * 15
+        + suspicious * 8
+    )
+
+    url_risk = min(
+        url_risk,
+        100
+    )
+
+    st.metric(
+        "URL Threat Score",
+        f"{url_risk:.1f}%"
+    )
+
+    st.progress(
+        min(url_risk / 100, 1.0)
+    )
+
+    if url_risk > 70:
+
+        st.error(
+            "HIGH-RISK MALICIOUS URL"
+        )
+
+        send_alert(
+            "SKEPTKL ALERT",
+            f"Malicious URL detected: {url_input}"
+        )
+
+    elif url_risk > 30:
+
+        st.warning(
+            "SUSPICIOUS URL DETECTED"
+        )
+
+    else:
+
+        st.success(
+            "LOW-RISK URL"
+        )
+
+# --------------------
+# FILE PIPELINE
+# --------------------
+if file:
 
     log(
         "INITIALIZING SKEPTKL PROTOCOL"
-    )
-
-    log(
-        "DECRYPTING FILE STRUCTURE"
-    )
-
-    log(
-        "ESTABLISHING THREAT INTELLIGENCE LINK"
-    )
-
-    log(
-        "ACTIVATING MULTIMODAL FORENSICS"
     )
 
     raw = file.read()
@@ -677,22 +952,18 @@ if file and phone:
 
     st.code(sha)
 
-    # --------------------
-    # VT
-    # --------------------
-    st.markdown(
-        "## ☣ THREAT INTELLIGENCE"
-    )
-
     vt = vt_scan(sha)
 
-    mal = vt.get("malicious", 0)
+    mal = vt.get(
+        "malicious",
+        0
+    )
 
-    sus = vt.get("suspicious", 0)
+    sus = vt.get(
+        "suspicious",
+        0
+    )
 
-    # --------------------
-    # TEXT
-    # --------------------
     text = ""
 
     if not name.endswith(
@@ -714,19 +985,6 @@ if file and phone:
 
         st.text(text[:1200])
 
-    else:
-
-        st.info(
-            "No textual evidence extracted."
-        )
-
-    # --------------------
-    # AI TEXT
-    # --------------------
-    st.markdown(
-        "## 🧠 AI TEXT MODEL"
-    )
-
     ai = ai_scan(text)
 
     ai_score = ai.get(
@@ -734,11 +992,6 @@ if file and phone:
         0
     )
 
-    st.json(ai)
-
-    # --------------------
-    # IMAGE DETECTION
-    # --------------------
     image_ai_score = 0
 
     if name.endswith(
@@ -748,10 +1001,6 @@ if file and phone:
         file.seek(0)
 
         image = Image.open(file)
-
-        st.markdown(
-            "## 🖼 SYNTHETIC IMAGE ANALYSIS"
-        )
 
         st.image(
             image,
@@ -767,18 +1016,11 @@ if file and phone:
             f"{image_ai_score*100:.1f}%"
         )
 
-    # --------------------
-    # VIDEO DETECTION
-    # --------------------
     video_ai_score = 0
 
     if name.endswith(
         (".mp4", ".mov", ".avi")
     ):
-
-        st.markdown(
-            "## 🎥 VIDEO FORENSICS"
-        )
 
         st.video(file)
 
@@ -793,9 +1035,6 @@ if file and phone:
             f"{video_ai_score*100:.1f}%"
         )
 
-    # --------------------
-    # RISK ENGINE
-    # --------------------
     risk = min(
 
         (
@@ -809,9 +1048,6 @@ if file and phone:
         100
     )
 
-    # --------------------
-    # DASHBOARD
-    # --------------------
     st.markdown(
         "## 📊 SOC RISK ENGINE"
     )
@@ -854,22 +1090,12 @@ if file and phone:
             f"{risk:.1f}%"
         )
 
-    # --------------------
-    # PROGRESS
-    # --------------------
     progress_value = max(
         0.0,
         min(risk / 100, 1.0)
     )
 
     st.progress(progress_value)
-
-    # --------------------
-    # CLASSIFICATION
-    # --------------------
-    st.markdown(
-        "## 🚨 CLASSIFICATION NODE"
-    )
 
     if mal > 0:
 
@@ -878,53 +1104,50 @@ if file and phone:
         )
 
         send_alert(
-            f"Malware detected in {name}",
-            phone
+            "SKEPTKL ALERT",
+            f"Malware detected in {name}"
         )
 
-    if ai_score > 0.7:
+    if ai_score > 0.20:
 
         st.warning(
             "AI-GENERATED TEXT SUSPECTED"
         )
 
         send_alert(
-            f"AI-generated text detected in {name}",
-            phone
+            "SKEPTKL ALERT",
+            f"AI-generated text detected in {name}"
         )
 
-    if image_ai_score > 0.7:
+    if image_ai_score > 0.20:
 
         st.warning(
             "SYNTHETIC IMAGE DETECTED"
         )
 
         send_alert(
-            f"AI-generated image detected in {name}",
-            phone
+            "SKEPTKL ALERT",
+            f"AI-generated image detected in {name}"
         )
 
-    if video_ai_score > 0.7:
+    if video_ai_score > 0.20:
 
         st.warning(
             "AI-GENERATED VIDEO DETECTED"
         )
 
         send_alert(
-            f"AI-generated video detected in {name}",
-            phone
+            "SKEPTKL ALERT",
+            f"AI-generated video detected in {name}"
         )
 
-    # --------------------
-    # FINAL RISK
-    # --------------------
-    if risk > 70:
+    if risk > 20:
 
         st.error(
             "HIGH RISK CASE FILE"
         )
 
-    elif risk > 30:
+    elif risk > 0:
 
         st.warning(
             "MODERATE RISK"
